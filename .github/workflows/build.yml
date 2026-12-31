@@ -19,13 +19,14 @@ jobs:
         with:
           workspaces: src-tauri
       - run: cargo install tauri-cli --version "^2" --locked
-      - run: |
+      - shell: bash
+        run: |
           code=0; cargo tauri build 2>&1 | tee build.log || code=$?
           if [ $code -ne 0 ]; then
-            echo "::error::$(sed 's/\x1b\[[0-9;]*m//g' build.log | grep -v -E '^ +(Compiling|Downloaded)' | tail -c 3500 | sed 's/%/%25/g' | awk '{printf "%s%%0A", echo "::error::$(grep -E -A14 '^(error|warning: unused)|Error' build.log | head -60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"}')"
+            msg=$(sed 's/\x1b\[[0-9;]*m//g' build.log | grep -v -E '^ +(Compiling|Downloaded)' | tail -c 3500 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error::$msg"
           fi
           exit $code
-        shell: bash
       - uses: actions/upload-artifact@v4
         with:
           name: Meta-setup

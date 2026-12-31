@@ -18,57 +18,22 @@ Built with Tauri 2 and Rust, the application uses the system WebView2 runtime in
 - Rust
 - Tauri 2
 - WebView2
-- JavaScript
-- HTML
 - NSIS
 
 ## Requirements
 
 - Windows 10 or later
 - WebView2 Runtime
-- Node.js and npm
 - Rust toolchain
-
-## Development
-
-Install the dependencies:
-
-```bash
-npm install
-```
-
-Start the application:
-
-```bash
-npm run dev
-```
 
 ## Build
 
-Build the Windows installer:
-
 ```bash
-npm run build
+cargo install tauri-cli --version "^2" --locked
+cargo tauri build
 ```
 
-The installer is generated using the NSIS target.
-
-## Project Structure
-
-```text
-.
-├── ressources/
-│   └── meta.ico
-├── src-tauri/
-│   ├── src/
-│   │   └── main.rs
-│   ├── tauri.conf.json
-│   └── Cargo.toml
-├── web/
-│   └── index.html
-├── package.json
-└── package-lock.json
-```
+The NSIS installer is generated in `src-tauri/target/release/bundle/nsis/`.
 
 ## Notes
 

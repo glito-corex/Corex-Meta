@@ -1,6 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use tauri::{webview::{DownloadEvent, NewWindowResponse}, Manager, Url, WebviewUrl, WebviewWindowBuilder};
+use std::{
+    collections::HashMap,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tauri::{
+    webview::{DownloadEvent, NewWindowResponse},
+    Manager, Url, WebviewUrl, WebviewWindowBuilder,
+};
 use tauri_plugin_opener::OpenerExt;
 
 const APP_TITLE: &str = "Meta";
@@ -40,20 +50,76 @@ fn open_external(app: &tauri::AppHandle, url: &Url) {
     }
 }
 
-/// Suggest a safe filename based on the download URL.
-fn suggested_filename(url: &Url) -> String {
-    url.path_segments()
-        .and_then(|mut segments| segments.next_back())
-        .filter(|name| !name.is_empty())
-        .map(|name| {
-            name.chars()
-                .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
-                .collect::<String>()
-        })
-        .filter(|name| name != "." && name != ".." && !name.is_empty())
-        .unwrap_or_else(|| "meta-download".to_string())
+/// Fichiers en cours de telechargement : URL -> emplacements temporaires.
+type Pending = Arc<Mutex<HashMap<String, Vec<PathBuf>>>>;
+
+/// Dossier temporaire unique, pour garder le nom d'origine du fichier.
+fn temp_target(name: &OsStr) -> std::io::Result<PathBuf> {
+    let id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("corex-meta-{id}"));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(name))
 }
 
+/// Demande ou enregistrer (hors du thread d'interface), puis deplace le fichier.
+fn save_as(app: tauri::AppHandle, temp: PathBuf) {
+    std::thread::spawn(move || {
+        let mut dialog = rfd::FileDialog::new().set_title("Enregistrer le fichier");
+        if let Some(name) = temp.file_name() {
+            dialog = dialog.set_file_name(name.to_string_lossy());
+        }
+        if let Ok(downloads) = app.path().download_dir() {
+            dialog = dialog.set_directory(downloads);
+        }
+        if let Some(window) = app.get_webview_window("main") {
+            dialog = dialog.set_parent(&window);
+        }
+        if let Some(path) = dialog.save_file() {
+            // rename echoue d'un disque a l'autre : on copie alors.
+            if std::fs::rename(&temp, &path).is_err() {
+                if let Err(error) = std::fs::copy(&temp, &path) {
+                    rfd::MessageDialog::new()
+                        .set_title("Enregistrement impossible")
+                        .set_description(format!(
+                            "{error}\nFichier conserve ici : {}",
+                            temp.display()
+                        ))
+                        .show();
+                    return;
+                }
+            }
+        }
+        discard(&temp);
+    });
+}
+
+fn discard(temp: &Path) {
+    let _ = std::fs::remove_file(temp);
+    if let Some(dir) = temp.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// Reduit la memoire de WebView2 quand la fenetre est minimisee.
+#[cfg(windows)]
+fn set_low_memory(window: &tauri::WebviewWindow, low: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use windows_core::Interface;
+    let _ = window.with_webview(move |webview| unsafe {
+        let level = if low {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        if let Ok(core) = webview.controller().CoreWebView2() {
+            if let Ok(core) = core.cast::<ICoreWebView2_19>() {
+                let _ = core.SetMemoryUsageTargetLevel(level);
+            }
+        }
+    });
+}
 /// Folder where WebView2 keeps cookies, cache and local storage (keeps you signed in).
 fn webview_data_dir(app: &tauri::AppHandle) -> tauri::Result<std::path::PathBuf> {
     Ok(app.path().app_local_data_dir()?.join("webview2"))
@@ -63,7 +129,10 @@ fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
     let nav_app = app.clone();
     let popup_app = app.clone();
 
-    WebviewWindowBuilder::new(
+    let download_app = app.clone();
+    let pending = Pending::default();
+
+    let window = WebviewWindowBuilder::new(
         app,
         "main",
         WebviewUrl::External(APP_URL.parse().expect("Invalid Meta AI URL")),
@@ -76,29 +145,41 @@ fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
     .on_download(move |_webview, event| {
         match event {
             DownloadEvent::Requested { url, destination } => {
-                let filename = suggested_filename(&url);
-                let mut dialog = rfd::FileDialog::new()
-                    .set_title("Enregistrer le fichier")
-                    .set_file_name(&filename);
-
-                if let Some(download_dir) = dirs_download_fallback() {
-                    dialog = dialog.set_directory(download_dir);
-                }
-
-                match dialog.save_file() {
-                    Some(path) => {
-                        eprintln!("Meta download requested: {url} -> {}", path.display());
-                        *destination = path;
+                // WebView2 propose deja le bon nom (main.js, etc.).
+                let name = destination
+                    .file_name()
+                    .map(OsStr::to_os_string)
+                    .unwrap_or_else(|| "fichier.txt".into());
+                match temp_target(&name) {
+                    Ok(temp) => {
+                        *destination = temp.clone();
+                        pending
+                            .lock()
+                            .unwrap()
+                            .entry(url.to_string())
+                            .or_default()
+                            .push(temp);
                         true
                     }
-                    None => {
-                        eprintln!("Meta download cancelled by user: {url}");
+                    Err(error) => {
+                        eprintln!("Dossier temporaire impossible : {error}");
                         false
                     }
                 }
             }
-            DownloadEvent::Finished { url, path, success } => {
-                eprintln!("Meta download finished: {url}, path: {path:?}, success: {success}");
+            DownloadEvent::Finished { url, success, .. } => {
+                let temp = pending
+                    .lock()
+                    .unwrap()
+                    .get_mut(url.as_str())
+                    .and_then(Vec::pop);
+                if let Some(temp) = temp {
+                    if success {
+                        save_as(download_app.clone(), temp);
+                    } else {
+                        discard(&temp);
+                    }
+                }
                 true
             }
             _ => true,
@@ -122,19 +203,21 @@ fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
     })
     .build()?;
 
-    Ok(())
-}
+    #[cfg(windows)]
+    {
+        let handle = window.clone();
+        window.on_window_event(move |event| {
+            if let tauri::WindowEvent::Resized(_) = event {
+                set_low_memory(&handle, handle.is_minimized().unwrap_or(false));
+            }
+        });
+    }
 
-/// Use the Windows Downloads folder as the initial location when available.
-fn dirs_download_fallback() -> Option<std::path::PathBuf> {
-    std::env::var_os("USERPROFILE").map(|profile| {
-        std::path::PathBuf::from(profile).join("Downloads")
-    })
+    Ok(())
 }
 
 fn main() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
@@ -144,6 +227,7 @@ fn main() {
                 let _ = create_main_window(app);
             }
         }))
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             create_main_window(app.handle())?;
             Ok(())

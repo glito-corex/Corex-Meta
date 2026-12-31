@@ -17,7 +17,7 @@ rfd = { version = "0.15.4", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.38"
-windows-core = "0.61"
+windows-core = "0.62"
 
 [profile.release]
 opt-level = "s"
